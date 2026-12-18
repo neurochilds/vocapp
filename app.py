@@ -2,7 +2,8 @@ from fastapi import FastAPI, Request, Depends, HTTPException, Response, Form
 from auth import AuthHandler
 from schemas import AuthDetails, WordDetails, DeleteWord
 import string
-from helpers import clean_dict, update_box, days_hours_mins, start_email_scheduler
+from helpers import clean_dict, update_box, days_hours_mins, start_email_scheduler, email_if_revision_due
+import os
 from validate_email_address import validate_email
 
 from models import User, Word, engine
@@ -27,7 +28,20 @@ templates = Jinja2Templates(directory="templates")
 dictionary = MultiDictionary()
 auth_handler = AuthHandler()
 
-start_email_scheduler()
+# On Vercel there is no long-running process: the daily reminder runs from a
+# Vercel cron job (vercel.json -> /api/cron/reminders). Elsewhere (Railway,
+# local) keep the in-process scheduler.
+if not os.getenv("VERCEL"):
+    start_email_scheduler()
+
+
+@app.get('/api/cron/reminders')
+def cron_reminders(request: Request):
+    secret = os.getenv('CRON_SECRET')
+    if not secret or request.headers.get('authorization') != f'Bearer {secret}':
+        raise HTTPException(status_code=401, detail='Unauthorized')
+    email_if_revision_due()
+    return {'ok': True}
 
 
 @app.exception_handler(HTTP_403_FORBIDDEN)
@@ -44,7 +58,7 @@ async def forbidden_exception_handler(request: Request, exc: HTTPException):
 
 @app.get('/register', response_class=HTMLResponse)
 def register_form(request: Request):
-    return templates.TemplateResponse("register.html", {"request": request})
+    return templates.TemplateResponse(request, "register.html", {"request": request})
 
 
 @app.post('/register', status_code=201)
@@ -58,18 +72,18 @@ def register(request: Request, username: str = Form(...), password: str = Form(.
 
     if password != confirm_password:
         error = "Passwords don't match"
-        return templates.TemplateResponse("register.html", {"request": request, "error": error})
+        return templates.TemplateResponse(request, "register.html", {"request": request, "error": error})
 
 
     with Session(engine) as session:
         user = session.exec(select(User).where(User.username == auth_details.username)).first()
         if user:
             error = 'Username already taken'
-            return templates.TemplateResponse("register.html", {"request": request, "error": error})
+            return templates.TemplateResponse(request, "register.html", {"request": request, "error": error})
         
         if not validate_email(username):
             error = 'Invalid email'
-            return templates.TemplateResponse("register.html", {"request": request, "error": error})
+            return templates.TemplateResponse(request, "register.html", {"request": request, "error": error})
 
         
         letter_missing = not any(ch.isalpha() for ch in password)
@@ -78,7 +92,7 @@ def register(request: Request, username: str = Form(...), password: str = Form(.
 
         if len(password) < 8 or any([letter_missing, number_missing, special_char_missing]):
             error = 'Password must be at least 8 characters and contain at least one letter, number and special character'
-            return templates.TemplateResponse("register.html", {"request": request, "error": error})
+            return templates.TemplateResponse(request, "register.html", {"request": request, "error": error})
 
         hashed_password = auth_handler.get_password_hash(auth_details.password)
 
@@ -90,7 +104,7 @@ def register(request: Request, username: str = Form(...), password: str = Form(.
 
 @app.get('/login', response_class=HTMLResponse)
 def login_form(request: Request):
-    return templates.TemplateResponse("login.html", {"request": request})
+    return templates.TemplateResponse(request, "login.html", {"request": request})
 
 
 @app.post('/login')
@@ -106,7 +120,7 @@ def login(request: Request, username: str = Form(...), password: str = Form(...)
         user = session.exec(select(User).where(User.username == auth_details.username)).first()
         if (not user) or (not auth_handler.verify_password(auth_details.password, user.password_hash)):
             error = 'Invalid username and/or password'
-            return templates.TemplateResponse("login.html", {"request": request, "error": error})
+            return templates.TemplateResponse(request, "login.html", {"request": request, "error": error})
         token = auth_handler.encode_token(user.username)
 
         response = RedirectResponse(url='/', status_code=303)
@@ -124,7 +138,7 @@ def index(request: Request, username = Depends(auth_handler.auth_wrapper)):
     This is called when endpoint is hit and ensures valid token has been passed in.
     If it passes, index.html is loaded.
     '''
-    return templates.TemplateResponse("index.html", {"request": request, "username": username})
+    return templates.TemplateResponse(request, "index.html", {"request": request, "username": username})
     
 
 @app.post('/logout')
@@ -146,7 +160,11 @@ async def lookup_word(request: Request, word: str = Form(...), username = Depend
         return {"word": word, "definition": None, "message": "Query must be a single word"}
 
     word = word.title()
-    response = dictionary.meaning('en', word)
+    try:
+        response = dictionary.meaning('en', word)
+    except Exception as exc:  # the scraping dictionary can fail outright on some hosts
+        print('dictionary lookup failed:', repr(exc))
+        response = ([], '', '')
 
     if response[1] == '':
         return {"word": word, "definition": None, "message": f"No results found for '{word}'"}
@@ -187,7 +205,7 @@ def check(username = Depends(auth_handler.auth_wrapper)):
 
 @app.get('/revise', response_class=HTMLResponse)
 def revise(request: Request, username = Depends(auth_handler.auth_wrapper)):
-    return templates.TemplateResponse("revise.html", {"request": request})
+    return templates.TemplateResponse(request, "revise.html", {"request": request})
 
 
 @app.get('/getwords')
@@ -239,7 +257,7 @@ def words(request: Request, username = Depends(auth_handler.auth_wrapper)):
                     'next_review': next_review
                 })
             
-    return templates.TemplateResponse("words.html", {"request": request, "words": words_list})
+    return templates.TemplateResponse(request, "words.html", {"request": request, "words": words_list})
 
 
 @app.post('/delete')

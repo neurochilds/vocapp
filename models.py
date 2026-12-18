@@ -25,4 +25,8 @@ class Word(SQLModel, table=True):
     user: Optional[User] = Relationship(back_populates='words')
 
 
-engine = create_engine(os.getenv("DATABASE_URL"))
+_db_url = os.getenv("DATABASE_URL", "")
+# SQLAlchemy needs postgresql://; some hosts (Neon, Heroku-style) hand out postgres://.
+if _db_url.startswith("postgres://"):
+    _db_url = "postgresql://" + _db_url[len("postgres://"):]
+engine = create_engine(_db_url, pool_pre_ping=True)

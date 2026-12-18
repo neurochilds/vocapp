@@ -1,1 +1,3 @@
 vocapp_database.db
+.vercel
+.env*
